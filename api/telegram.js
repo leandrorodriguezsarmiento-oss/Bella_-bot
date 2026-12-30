@@ -8,8 +8,11 @@ const menu={keyboard:[[{text:'👤 Mi perfil'},{text:'💰 Saldo'}],[{text:'📸
 
 const adminId=()=>String(process.env.ADMIN_ID||'').trim();
 const isAdmin=id=>String(id||'')===adminId();
-const adminMenu={keyboard:[[{text:'📥 Revisar pendientes'},{text:'📊 Resumen'}],[{text:'🏠 Panel admin'}]],resize_keyboard:true,is_persistent:true,one_time_keyboard:false,input_field_placeholder:'Revisión de publicaciones'};
+const adminMenu={keyboard:[[{text:'📥 Revisar pendientes'},{text:'📊 Resumen'}],[{text:'📢 Crear publicación'},{text:'🏠 Panel admin'}]],resize_keyboard:true,is_persistent:true,one_time_keyboard:false,input_field_placeholder:'Panel de administración'};
 
+async function ensureBroadcastSchema(db){
+ await db`CREATE TABLE IF NOT EXISTS bella_admin_broadcast_drafts (admin_id BIGINT PRIMARY KEY, message_text TEXT, media_type TEXT, file_id TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`;
+}
 async function ensureApprovalSchema(db){
  await db`ALTER TABLE bella_content ADD COLUMN IF NOT EXISTS payout_amount NUMERIC(12,2)`;
  await db`CREATE TABLE IF NOT EXISTS bella_admin_payment_drafts (admin_id BIGINT PRIMARY KEY, content_id BIGINT NOT NULL, amount NUMERIC(12,2), review_message_id BIGINT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`;
@@ -88,6 +91,34 @@ if(cb==='adult_yes'){await db`UPDATE bella_users SET is_adult=TRUE,state='menu' 
 if(cb==='adult_no'){await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id});await tg('sendMessage',{chat_id:chat,text:'❌ Este servicio es solo para mayores de 18 años.'});return res.status(200).json({ok:true});}
 
 
+if(cb==='broadcast_send'||cb==='broadcast_cancel'){
+ if(!isAdmin(from.id)){await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id,text:'Acceso no autorizado',show_alert:true});return res.status(200).json({ok:true});}
+ await ensureBroadcastSchema(db);
+ const drafts=await db`SELECT message_text,media_type,file_id FROM bella_admin_broadcast_drafts WHERE admin_id=${from.id} LIMIT 1`;
+ const draft=drafts[0];
+ if(!draft||!draft.message_text){await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id,text:'No hay publicación preparada',show_alert:true});return res.status(200).json({ok:true});}
+ if(cb==='broadcast_cancel'){
+  await db`DELETE FROM bella_admin_broadcast_drafts WHERE admin_id=${from.id}`;
+  await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id,text:'Borrador eliminado'});
+  await tg('sendMessage',{chat_id:chat,text:'🚫 Publicación cancelada. No se envió a ningún usuario.',reply_markup:adminMenu});
+  return res.status(200).json({ok:true});
+ }
+ const recipients=await db`SELECT telegram_id FROM bella_users WHERE telegram_id<>${adminId()} ORDER BY telegram_id`;
+ await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id,text:'Enviando publicación…'});
+ let sent=0,failed=0;
+ for(const recipient of recipients){
+  try{
+   const payload={chat_id:String(recipient.telegram_id)};
+   if(draft.media_type==='video')await tg('sendVideo',{...payload,video:draft.file_id,caption:draft.message_text.slice(0,1024)});
+   else if(draft.media_type==='photo')await tg('sendPhoto',{...payload,photo:draft.file_id,caption:draft.message_text.slice(0,1024)});
+   else await tg('sendMessage',{...payload,text:draft.message_text});
+   sent++;
+  }catch(e){failed++;console.warn('admin_broadcast_failed',String(recipient.telegram_id),e.message);}
+ }
+ await db`DELETE FROM bella_admin_broadcast_drafts WHERE admin_id=${from.id}`;
+ await tg('sendMessage',{chat_id:chat,text:'📢 Publicación finalizada.\n\n✅ Enviadas: '+sent+'\n⚠️ No entregadas: '+failed+'\n👥 Destinatarios registrados: '+recipients.length+'\n\nEl envío fue iniciado manualmente desde el panel.',reply_markup:adminMenu});
+ return res.status(200).json({ok:true});
+}
 if(cb.startsWith('review_')){
  const match=/^review_(approve|reject)_(\d+)$/.exec(cb);
  if(!match||!isAdmin(from.id)){
@@ -174,11 +205,13 @@ if(text==='/miid'||text==='/id'){
 if(isAdmin(from.id)){
  if(text==='/cancelar'){
   await ensureApprovalSchema(db);
+  await ensureBroadcastSchema(db);
   await db`DELETE FROM bella_admin_payment_drafts WHERE admin_id=${from.id}`;
-  await tg('sendMessage',{chat_id:chat,text:'🚫 Operación cancelada. No se ha abonado ningún importe.',reply_markup:adminMenu});
+  await db`DELETE FROM bella_admin_broadcast_drafts WHERE admin_id=${from.id}`;
+  await tg('sendMessage',{chat_id:chat,text:'🚫 Operación cancelada. No se abonó ningún importe ni se envió ninguna publicación.',reply_markup:adminMenu});
   return res.status(200).json({ok:true});
  }
- if(u.message?.text && !['/start','/admin','/panel','/pendientes','/miid','/id','🏠 Panel admin','📥 Revisar pendientes','📊 Resumen'].includes(text)){
+ if(u.message?.text && !['/start','/admin','/panel','/pendientes','/miid','/id','🏠 Panel admin','📥 Revisar pendientes','📊 Resumen','📢 Crear publicación'].includes(text)){
   await ensureApprovalSchema(db);
   const draft=await paymentDraft(db,from.id);
   if(draft){
@@ -191,12 +224,25 @@ if(isAdmin(from.id)){
    await tg('sendMessage',{chat_id:chat,text:'🧾 Confirma el abono:\\n\\n📸 Publicación #'+draft.content_id+'\\n💵 A sumar al saldo: '+formatReais(cents)+'\\n\\nSolo se abonará cuando pulses Confirmar.',reply_markup:payConfirmKeyboard(draft.content_id,cents)});
    return res.status(200).json({ok:true});
   }
+  await ensureBroadcastSchema(db);
+  const broadcastRows=await db`SELECT message_text,media_type,file_id FROM bella_admin_broadcast_drafts WHERE admin_id=${from.id} LIMIT 1`;
+  if(broadcastRows.length){
+   await db`UPDATE bella_admin_broadcast_drafts SET message_text=${text},media_type=NULL,file_id=NULL,created_at=NOW() WHERE admin_id=${from.id}`;
+   await tg('sendMessage',{chat_id:chat,text:'📝 Texto guardado. Ahora puedes adjuntar una foto o un video de hasta 60 segundos, o enviar el mensaje solo con el texto.',reply_markup:{inline_keyboard:[[{text:'📨 Enviar ahora',callback_data:'broadcast_send'}],[{text:'❌ Cancelar',callback_data:'broadcast_cancel'}]]}});
+   return res.status(200).json({ok:true});
+  }
  }
  if(text==='/start'||text==='/admin'||text==='/panel'||text==='🏠 Panel admin'){
   await tg('sendMessage',{chat_id:chat,text:'🛡️ BELLA CLUB · Panel administrador\n\nAquí recibes y revisas las publicaciones de los usuarios. No necesitas enviar contenido.',reply_markup:adminMenu});
   return res.status(200).json({ok:true});
  }
- if(text==='/pendientes'||text==='📥 Revisar pendientes'){
+ if(text==='📢 Crear publicación'){
+  await ensureBroadcastSchema(db);
+  await db`INSERT INTO bella_admin_broadcast_drafts(admin_id,message_text,media_type,file_id,created_at) VALUES(${from.id},NULL,NULL,NULL,NOW()) ON CONFLICT(admin_id) DO UPDATE SET message_text=NULL,media_type=NULL,file_id=NULL,created_at=NOW()`;
+  await tg('sendMessage',{chat_id:chat,text:'📢 NUEVA PUBLICACIÓN DEL ADMINISTRADOR\n\nEscribe el texto que recibirán los usuarios. Después podrás adjuntar una foto o un video de máximo 60 segundos, o enviar solo el texto.\n\nNo se enviará nada hasta que pulses «Enviar ahora».\nPara salir, envía /cancelar.',reply_markup:adminMenu});
+  return res.status(200).json({ok:true});
+ }
+if(text==='/pendientes'||text==='📥 Revisar pendientes'){
   await pendingForAdmin(db);
   return res.status(200).json({ok:true});
  }
@@ -205,6 +251,19 @@ if(isAdmin(from.id)){
   const counts=Object.fromEntries(rows.map(r=>[r.status,Number(r.total)]));
   await tg('sendMessage',{chat_id:chat,text:'📊 BELLA CLUB · Resumen de publicaciones\n\n⏳ Pendientes: '+(counts.pending||0)+'\n✅ Aprobadas: '+(counts.approved||0)+'\n❌ Rechazadas: '+(counts.rejected||0),reply_markup:adminMenu});
   return res.status(200).json({ok:true});
+ }
+ if(u.message?.photo||u.message?.video){
+  await ensureBroadcastSchema(db);
+  const drafts=await db`SELECT message_text FROM bella_admin_broadcast_drafts WHERE admin_id=${from.id} LIMIT 1`;
+  if(drafts.length&&drafts[0].message_text){
+   const video=u.message.video;
+   if(video&&Number(video.duration)>60){await tg('sendMessage',{chat_id:chat,text:'⚠️ El video debe durar como máximo 60 segundos. Envía otro video o cancela con /cancelar.'});return res.status(200).json({ok:true});}
+   const mediaType=video?'video':'photo';
+   const fileId=video?.file_id||u.message.photo.at(-1).file_id;
+   await db`UPDATE bella_admin_broadcast_drafts SET media_type=${mediaType},file_id=${fileId},created_at=NOW() WHERE admin_id=${from.id}`;
+   await tg('sendMessage',{chat_id:chat,text:'✅ Archivo adjuntado ('+(video?'video':'foto')+'). El envío sigue siendo manual: pulsa «Enviar ahora» para notificar a los usuarios.',reply_markup:{inline_keyboard:[[{text:'📨 Enviar ahora',callback_data:'broadcast_send'}],[{text:'❌ Cancelar',callback_data:'broadcast_cancel'}]]}});
+   return res.status(200).json({ok:true});
+  }
  }
  if(u.callback_query){
   await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id});
