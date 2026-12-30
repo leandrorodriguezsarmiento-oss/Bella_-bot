@@ -12,6 +12,7 @@ const adminMenu={keyboard:[[{text:'📥 Revisar pendientes'},{text:'📊 Resumen
 
 async function ensureBroadcastSchema(db){
  await db`CREATE TABLE IF NOT EXISTS bella_admin_broadcast_drafts (admin_id BIGINT PRIMARY KEY, message_text TEXT, media_type TEXT, file_id TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`;
+ await db`ALTER TABLE bella_admin_broadcast_drafts ADD COLUMN IF NOT EXISTS sent_count INTEGER NOT NULL DEFAULT 0`;
 }
 async function ensureApprovalSchema(db){
  await db`ALTER TABLE bella_content ADD COLUMN IF NOT EXISTS payout_amount NUMERIC(12,2)`;
@@ -91,20 +92,22 @@ if(cb==='adult_yes'){await db`UPDATE bella_users SET is_adult=TRUE,state='menu' 
 if(cb==='adult_no'){await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id});await tg('sendMessage',{chat_id:chat,text:'❌ Este servicio es solo para mayores de 18 años.'});return res.status(200).json({ok:true});}
 
 
-if(cb==='broadcast_send'||cb==='broadcast_cancel'){
+if(cb==='broadcast_send'||cb==='broadcast_continue'||cb==='broadcast_cancel'){
  if(!isAdmin(from.id)){await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id,text:'Acceso no autorizado',show_alert:true});return res.status(200).json({ok:true});}
  await ensureBroadcastSchema(db);
- const drafts=await db`SELECT message_text,media_type,file_id FROM bella_admin_broadcast_drafts WHERE admin_id=${from.id} LIMIT 1`;
+ const drafts=await db`SELECT message_text,media_type,file_id,sent_count FROM bella_admin_broadcast_drafts WHERE admin_id=${from.id} LIMIT 1`;
  const draft=drafts[0];
  if(!draft||!draft.message_text){await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id,text:'No hay publicación preparada',show_alert:true});return res.status(200).json({ok:true});}
  if(cb==='broadcast_cancel'){
   await db`DELETE FROM bella_admin_broadcast_drafts WHERE admin_id=${from.id}`;
   await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id,text:'Borrador eliminado'});
-  await tg('sendMessage',{chat_id:chat,text:'🚫 Publicación cancelada. No se envió a ningún usuario.',reply_markup:adminMenu});
+  await tg('sendMessage',{chat_id:chat,text:'🚫 Publicación cancelada. No se enviará el resto de destinatarios.',reply_markup:adminMenu});
   return res.status(200).json({ok:true});
  }
- const recipients=await db`SELECT telegram_id FROM bella_users WHERE telegram_id<>${adminId()} ORDER BY telegram_id`;
- await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id,text:'Enviando publicación…'});
+ const totalRows=await db`SELECT COUNT(*)::int AS total FROM bella_users WHERE telegram_id<>${from.id}`;
+ const total=Number(totalRows[0]?.total||0),offset=Number(draft.sent_count||0);
+ const recipients=await db`SELECT telegram_id FROM bella_users WHERE telegram_id<>${from.id} ORDER BY telegram_id LIMIT 200 OFFSET ${offset}`;
+ await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id,text:'Enviando lote…'});
  let sent=0,failed=0;
  for(const recipient of recipients){
   try{
@@ -114,9 +117,17 @@ if(cb==='broadcast_send'||cb==='broadcast_cancel'){
    else await tg('sendMessage',{...payload,text:draft.message_text});
    sent++;
   }catch(e){failed++;console.warn('admin_broadcast_failed',String(recipient.telegram_id),e.message);}
+  await new Promise(resolve=>setTimeout(resolve,40));
  }
- await db`DELETE FROM bella_admin_broadcast_drafts WHERE admin_id=${from.id}`;
- await tg('sendMessage',{chat_id:chat,text:'📢 Publicación finalizada.\n\n✅ Enviadas: '+sent+'\n⚠️ No entregadas: '+failed+'\n👥 Destinatarios registrados: '+recipients.length+'\n\nEl envío fue iniciado manualmente desde el panel.',reply_markup:adminMenu});
+ const processed=offset+recipients.length;
+ const remaining=Math.max(0,total-processed);
+ if(remaining>0){
+  await db`UPDATE bella_admin_broadcast_drafts SET sent_count=${processed} WHERE admin_id=${from.id}`;
+  await tg('sendMessage',{chat_id:chat,text:'📢 Lote terminado.\n\n✅ Enviadas en este lote: '+sent+'\n⚠️ No entregadas: '+failed+'\n📍 Procesados: '+processed+' de '+total+'\n⏳ Restan: '+remaining+'\n\nPulsa continuar para enviar el siguiente lote.',reply_markup:{inline_keyboard:[[{text:'➡️ Continuar envío',callback_data:'broadcast_continue'}],[{text:'❌ Cancelar resto',callback_data:'broadcast_cancel'}]]}});
+ }else{
+  await db`DELETE FROM bella_admin_broadcast_drafts WHERE admin_id=${from.id}`;
+  await tg('sendMessage',{chat_id:chat,text:'📢 Publicación finalizada.\n\n✅ Enviadas en este lote: '+sent+'\n⚠️ No entregadas: '+failed+'\n👥 Destinatarios procesados: '+processed+'\n\nEl envío fue iniciado manualmente desde el panel.',reply_markup:adminMenu});
+ }
  return res.status(200).json({ok:true});
 }
 if(cb.startsWith('review_')){
