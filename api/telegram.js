@@ -106,7 +106,7 @@ if(cb==='broadcast_send'||cb==='broadcast_continue'||cb==='broadcast_cancel'){
  }
  const totalRows=await db`SELECT COUNT(*)::int AS total FROM bella_users WHERE telegram_id<>${from.id}`;
  const total=Number(totalRows[0]?.total||0),offset=Number(draft.sent_count||0);
- const recipients=await db`SELECT telegram_id FROM bella_users WHERE telegram_id<>${from.id} ORDER BY telegram_id LIMIT 200 OFFSET ${offset}`;
+ const recipients=await db`SELECT telegram_id FROM bella_users WHERE telegram_id<>${from.id} ORDER BY telegram_id LIMIT 40 OFFSET ${offset}`;
  await tg('answerCallbackQuery',{callback_query_id:u.callback_query.id,text:'Enviando lote…'});
  let sent=0,failed=0;
  for(const recipient of recipients){
@@ -117,7 +117,7 @@ if(cb==='broadcast_send'||cb==='broadcast_continue'||cb==='broadcast_cancel'){
    else await tg('sendMessage',{...payload,text:draft.message_text});
    sent++;
   }catch(e){failed++;console.warn('admin_broadcast_failed',String(recipient.telegram_id),e.message);}
-  await new Promise(resolve=>setTimeout(resolve,40));
+  await new Promise(resolve=>setTimeout(resolve,60));
  }
  const processed=offset+recipients.length;
  const remaining=Math.max(0,total-processed);
@@ -238,7 +238,7 @@ if(isAdmin(from.id)){
   await ensureBroadcastSchema(db);
   const broadcastRows=await db`SELECT message_text,media_type,file_id FROM bella_admin_broadcast_drafts WHERE admin_id=${from.id} LIMIT 1`;
   if(broadcastRows.length){
-   await db`UPDATE bella_admin_broadcast_drafts SET message_text=${text},media_type=NULL,file_id=NULL,created_at=NOW() WHERE admin_id=${from.id}`;
+   await db`UPDATE bella_admin_broadcast_drafts SET message_text=${text},media_type=NULL,file_id=NULL,sent_count=0,created_at=NOW() WHERE admin_id=${from.id}`;
    await tg('sendMessage',{chat_id:chat,text:'📝 Texto guardado. Ahora puedes adjuntar una foto o un video de hasta 60 segundos, o enviar el mensaje solo con el texto.',reply_markup:{inline_keyboard:[[{text:'📨 Enviar ahora',callback_data:'broadcast_send'}],[{text:'❌ Cancelar',callback_data:'broadcast_cancel'}]]}});
    return res.status(200).json({ok:true});
   }
@@ -249,7 +249,7 @@ if(isAdmin(from.id)){
  }
  if(text==='📢 Crear publicación'){
   await ensureBroadcastSchema(db);
-  await db`INSERT INTO bella_admin_broadcast_drafts(admin_id,message_text,media_type,file_id,created_at) VALUES(${from.id},NULL,NULL,NULL,NOW()) ON CONFLICT(admin_id) DO UPDATE SET message_text=NULL,media_type=NULL,file_id=NULL,created_at=NOW()`;
+  await db`INSERT INTO bella_admin_broadcast_drafts(admin_id,message_text,media_type,file_id,created_at) VALUES(${from.id},NULL,NULL,NULL,NOW()) ON CONFLICT(admin_id) DO UPDATE SET message_text=NULL,media_type=NULL,file_id=NULL,sent_count=0,created_at=NOW()`;
   await tg('sendMessage',{chat_id:chat,text:'📢 NUEVA PUBLICACIÓN DEL ADMINISTRADOR\n\nEscribe el texto que recibirán los usuarios. Después podrás adjuntar una foto o un video de máximo 60 segundos, o enviar solo el texto.\n\nNo se enviará nada hasta que pulses «Enviar ahora».\nPara salir, envía /cancelar.',reply_markup:adminMenu});
   return res.status(200).json({ok:true});
  }
